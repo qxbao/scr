@@ -4,6 +4,7 @@ param(
     [string[]]$Path,
     [string]$Type = 'Image,Video',
     [string[]]$Exclude = @(),
+    [string[]]$ExcludeLike = @('claude', 'codex', 'gemini', 'antigravity'),
     [switch]$NoPrune,
     [int]$MinSizeKB = 0,
     [switch]$IncludeRemovable,
@@ -160,6 +161,9 @@ public static unsafe class Scanner {
     }
 
     static HashSet<ulong> projExt;
+    static string[] nameLike = new string[0];
+
+    public static void SetNameLike(string[] v) { nameLike = v ?? new string[0]; }
 
     static ScanResult Run(string[] roots, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
         HashSet<ulong> ext = new HashSet<ulong>();
@@ -236,7 +240,10 @@ public static unsafe class Scanner {
                         res.Files.RemoveRange(firstFile, res.Files.Count - firstFile); res.Bytes = bytesBefore;
                         subs.Clear(); res.Pruned++; return;
                     }
-                    if (any.Contains(name) || (isTop && top.Contains(name))) { res.Pruned++; continue; }
+                    bool prune = any.Contains(name) || (isTop && top.Contains(name));
+                    for (int li = 0; !prune && li < nameLike.Length; li++)
+                        if (name.IndexOf(nameLike[li], StringComparison.OrdinalIgnoreCase) >= 0) prune = true;
+                    if (prune) { res.Pruned++; continue; }
                     subs.Add(dir + name + "\\");
                     continue;
                 }
@@ -743,6 +750,7 @@ try {
         $skipTop = 'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Recovery', 'WindowsApps', 'WpSystem', '$WinREAgent', 'SteamLibrary', 'XboxGames', 'Epic Games', 'GOG Games', 'Riot Games', 'EA Games', 'Origin Games', 'Games', 'MSOCache'
     }
     $skipAny += $Exclude
+    [MediaR2.Scanner]::SetNameLike([string[]]@($ExcludeLike | Where-Object { $_ }))
 
     if ($Path -or $KnownFolders) {
         $roots = @()
