@@ -7,6 +7,7 @@ param(
     [switch]$NoPrune,
     [int]$MinSizeKB = 0,
     [switch]$IncludeRemovable,
+    [switch]$KnownFolders,
     [switch]$Upload,
     [string]$Prefix = "media/$env:COMPUTERNAME",
     [int]$Concurrency = 0,
@@ -727,11 +728,18 @@ try {
     }
     $skipAny += $Exclude
 
+    if ($Path -and $KnownFolders) { Stop-With 400 }
     if ($Path) {
         $roots = foreach ($p in $Path) {
             if (-not (Test-Path -LiteralPath $p -PathType Container)) { Stop-With 404 }
             (Resolve-Path -LiteralPath $p).ProviderPath
         }
+    } elseif ($KnownFolders) {
+        $dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+        if (-not $dl) { $dl = Join-Path $HOME 'Downloads' }
+        $roots = @($dl, [Environment]::GetFolderPath('MyPictures'), [Environment]::GetFolderPath('MyVideos')) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+        if (-not $roots) { Stop-With 404 }
     } else {
         $sys = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
         $roots = @($HOME) + @([IO.DriveInfo]::GetDrives() | Where-Object {
