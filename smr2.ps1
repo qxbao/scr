@@ -17,7 +17,11 @@ param(
     [switch]$AllowMetered,
     [string]$Report,
     [int]$Limit = 0,
-    [switch]$Progress
+    [switch]$Progress,
+    [switch]$Detail,
+    [switch]$Zip,
+    [string]$ZipName = "media-$env:COMPUTERNAME-$(Get-Date -Format yyyyMMdd-HHmmss).zip",
+    [string]$ZipDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -362,7 +366,7 @@ public sealed class CodeException : Exception {
     }
 }
 
-public sealed class Failure { public int Code; public string Path; }
+public sealed class Failure { public int Code; public string Path; public string Detail; }
 
 sealed class FileSlice : HttpContent {
     const int Chunk = 64 * 1024;
@@ -532,17 +536,21 @@ public sealed class Uploader {
 
     void Fail(MediaFile f, Exception e) {
         Failure x = new Failure(); x.Code = CodeException.Of(e); x.Path = f.Path;
+        for (Exception c = e; c != null; c = c.InnerException) x.Detail = (x.Detail == null ? "" : x.Detail + " <- ") + c.GetType().Name + ": " + c.Message;
         Failures.Enqueue(x);
     }
 
-    public Task Start(List<MediaFile> files, bool polite, double maxBytesPerSec, int limit) {
+    public Task Start(List<MediaFile> files, bool polite, double maxBytesPerSec, int limit) { return Start(files, polite, maxBytesPerSec, limit, null); }
+
+    public Task Start(List<MediaFile> files, bool polite, double maxBytesPerSec, int limit, string singleKey) {
         List<Item> small = new List<Item>(), large = new List<Item>();
         HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (MediaFile f in files) {
             if (limit > 0 && PlannedFiles >= limit) break;
             try {
                 string path = f.Path.StartsWith(@"\\") ? "UNC/" + f.Path.Substring(2) : f.Path.Substring(0, 1).ToUpperInvariant() + f.Path.Substring(2);
-                Item it = new Item(); it.File = f; it.Key = (prefix.Length > 0 ? prefix + "/" : "") + path.Replace('\\', '/');
+                Item it = new Item(); it.File = f;
+                it.Key = singleKey != null ? singleKey : (prefix.Length > 0 ? prefix + "/" : "") + path.Replace('\\', '/');
                 string norm = Norm(it.Key);
                 if (new UTF8Encoding(false, true).GetByteCount(it.Key) > 1024) throw new CodeException(414, true);
                 if (!seen.Add(norm)) throw new CodeException(409, true);
@@ -732,6 +740,7 @@ $kinds = @{
 
 $response = [ordered]@{ code = 200 }
 $up = $null
+$zipPath = $null
 $uploadClock = New-Object Diagnostics.Stopwatch
 $proc = [Diagnostics.Process]::GetCurrentProcess()
 $oldPriority = $proc.PriorityClass
@@ -820,7 +829,52 @@ try {
         $files | Select-Object Path, Length, ModifiedUtc | Export-Csv -LiteralPath $Report -NoTypeInformation -Encoding UTF8
     }
 
-    if ($Upload) {
+    if ($Upload -and $Zip -and $files.Count) {
+        $dir = if ($ZipDir) { $ZipDir } else { $env:TEMP }
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Stop-With 404 }
+        $script:zipPath = Join-Path $dir $ZipName
+        $need = ($files | Measure-Object -Property Length -Sum).Sum
+        $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $dir).ProviderPath))).AvailableFreeSpace
+        if ($free -lt $need + 64MB) { Stop-With 507 }
+        $response.zip = [ordered]@{ path = $zipPath; files = $files.Count; bytes = $need }
+        $zipClock = [Diagnostics.Stopwatch]::StartNew()
+        Add-Type -AssemblyName System.IO.Compression
+        $zipArchive = $null
+        $fsz = [IO.File]::Open($zipPath, 'Create')
+        try {
+            $zipArchive = New-Object IO.Compression.ZipArchive($fsz, [IO.Compression.ZipArchiveMode]::Create)
+            $zdone = 0L; $buf = New-Object 'byte[]' 1048576
+            foreach ($mf in $files) {
+                if ($cancel.IsCancellationRequested) { Stop-With 499 }
+                $entryName = ($mf.Path -replace '^([A-Za-z]):', '$1' -replace '^\\\\', 'UNC/') -replace '\\', '/'
+                $mtime = $mf.ModifiedUtc
+                $entry = $zipArchive.CreateEntry($entryName, [IO.Compression.CompressionLevel]::NoCompression)
+                if ($mtime.Year -ge 1980 -and $mtime.Year -le 2107) { $entry.LastWriteTime = [DateTimeOffset]$mtime }
+                $es = $entry.Open()
+                $src = [MediaR2.Native]::OpenRead($mf.Path)
+                try { while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) { $es.Write($buf, 0, $n) } }
+                finally { $src.Dispose(); $es.Dispose() }
+                $zdone += $mf.Length
+                if ($Progress) { Write-Response ([ordered]@{ code = 102; zip = [ordered]@{ done = $zdone; total = $need; files = $files.Count; ms = $zipClock.ElapsedMilliseconds } }) }
+            }
+        } finally { if ($zipArchive) { $zipArchive.Dispose() }; $fsz.Dispose() }
+        $response.zip.ms = $zipClock.ElapsedMilliseconds
+
+        $wt = (Get-Item -LiteralPath $zipPath).LastWriteTimeUtc.ToFileTimeUtc()
+        $mfz = New-Object MediaR2.MediaFile
+        $mfz.Path = $zipPath; $mfz.Length = (Get-Item -LiteralPath $zipPath).Length; $mfz.Written = $wt
+        $one = New-Object 'System.Collections.Generic.List[MediaR2.MediaFile]'
+        $one.Add($mfz)
+        $key = (($(if ($Prefix) { $Prefix.Replace('\', '/').Trim('/') + '/' } else { '' })) + $ZipName)
+        while (-not $listing.Wait(100)) { }
+        $uploadClock.Start()
+        $task = $up.Start($one, (-not $FullSpeed), $MaxMbps * 125000.0, 0, $key)
+        while (-not $task.Wait(1000)) {
+            if ($Progress) { Write-Response ([ordered]@{ code = 102; upload = Get-UploadState $up $uploadClock.ElapsedMilliseconds }) }
+        }
+        Remove-Item -LiteralPath $zipPath -ErrorAction SilentlyContinue
+        if ($up.Failures.Count) { $response.code = 207 }
+    } elseif ($Upload) {
         while (-not $listing.Wait(100)) { }
         $uploadClock.Start()
         $task = $up.Start($files, (-not $FullSpeed), $MaxMbps * 125000.0, $Limit)
@@ -831,15 +885,21 @@ try {
     }
 } catch {
     $response.code = [MediaR2.CodeException]::Of($_.Exception)
+    if ($Detail) {
+        $e = $_.Exception
+        $chain = while ($e) { "$($e.GetType().Name): $($e.Message)"; $e = $e.InnerException }
+        $response.detail = $chain -join ' <- '
+    }
 } finally {
     $cancel.Cancel()
     if ($up) { $up.Shutdown() }
+    if ($zipPath) { Remove-Item -LiteralPath $zipPath -ErrorAction SilentlyContinue }
     $proc.PriorityClass = $oldPriority
 }
 
 if ($up) {
     $response.upload = Get-UploadState $up $uploadClock.ElapsedMilliseconds
-    $response.errors = [object[]]@($up.Failures.ToArray() | ForEach-Object { [ordered]@{ code = $_.Code; path = $_.Path } })
+    $response.errors = [object[]]@($up.Failures.ToArray() | ForEach-Object { $(if ($Detail) { [ordered]@{ code = $_.Code; path = $_.Path; detail = $_.Detail } } else { [ordered]@{ code = $_.Code; path = $_.Path } }) })
 }
 Write-Response $response
 exit $(if ($response.code -eq 200) { 0 } elseif ($response.code -eq 207) { 1 } else { 2 })
