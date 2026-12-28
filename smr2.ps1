@@ -722,8 +722,8 @@ try {
     $skipAny = @()
     $skipTop = @()
     if (-not $NoPrune) {
-        $skipAny = 'node_modules .git .svn .hg __pycache__ site-packages .venv .tox .nuget .cargo .rustup .gradle .m2 .npm .pnpm-store .cache .vscode .cursor AppData $RECYCLE.BIN'.Split(' ') + 'System Volume Information'
-        $skipTop = 'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Recovery', 'WindowsApps', 'WpSystem', '$WinREAgent', 'SteamLibrary', 'XboxGames', 'Epic Games', 'MSOCache'
+        $skipAny = 'node_modules .git .svn .hg __pycache__ site-packages .venv .tox .nuget .cargo .rustup .gradle .m2 .npm .pnpm-store .cache .vscode .cursor AppData $RECYCLE.BIN bin obj build dist out target vendor packages bower_components .next .nuxt .terraform Intermediate Saved DerivedDataCache'.Split(' ') + @('System Volume Information', 'Zalo Data', 'Zalo')
+        $skipTop = 'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Recovery', 'WindowsApps', 'WpSystem', '$WinREAgent', 'SteamLibrary', 'XboxGames', 'Epic Games', 'GOG Games', 'Riot Games', 'EA Games', 'Origin Games', 'Games', 'MSOCache'
     }
     $skipAny += $Exclude
 
