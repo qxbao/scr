@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string[]]$Path,
+    [string[]]$TopPath = @(),
     [string]$Type = 'Image,Video',
     [string[]]$Exclude = @(),
     [string[]]$ExcludeLike = @('claude', 'codex', 'gemini', 'antigravity'),
@@ -146,7 +147,7 @@ public static unsafe class Scanner {
     sealed class Pool {
         public ConcurrentStack<string> Work = new ConcurrentStack<string>();
         public SemaphoreSlim Signal = new SemaphoreSlim(0);
-        public int Pending; public int Threads;
+        public int Pending; public int Threads; public bool Recurse = true;
     }
 
     static ulong Pack(char* s, int n) {
@@ -161,8 +162,8 @@ public static unsafe class Scanner {
         return v;
     }
 
-    public static Task<ScanResult> Start(string[] roots, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
-        return Task.Factory.StartNew(delegate { return Run(roots, threads, exts, skipAny, skipTop, min, markers, ct); }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    public static Task<ScanResult> Start(string[] roots, bool[] recurse, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
+        return Task.Factory.StartNew(delegate { return Run(roots, recurse, threads, exts, skipAny, skipTop, min, markers, ct); }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
     static HashSet<ulong> projExt;
@@ -172,7 +173,7 @@ public static unsafe class Scanner {
     public static void SetNameLike(string[] v) { nameLike = v ?? new string[0]; }
     public static void SetFileLike(string[] v) { fileLike = v ?? new string[0]; }
 
-    static ScanResult Run(string[] roots, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
+    static ScanResult Run(string[] roots, bool[] recurse, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
         HashSet<ulong> ext = new HashSet<ulong>();
         foreach (string e in exts) fixed (char* p = e) ext.Add(Pack(p, e.Length));
         HashSet<ulong> pe = new HashSet<ulong>();
@@ -184,7 +185,7 @@ public static unsafe class Scanner {
         Exception error = null;
         List<Thread> all = new List<Thread>();
         for (int r = 0; r < roots.Length; r++) {
-            Pool pool = new Pool(); pool.Threads = threads[r]; pool.Pending = 1;
+            Pool pool = new Pool(); pool.Threads = threads[r]; pool.Pending = 1; pool.Recurse = recurse[r];
             pool.Work.Push(roots[r]); pool.Signal.Release();
             for (int i = 0; i < pool.Threads; i++) {
                 Thread t = new Thread(delegate() {
@@ -218,7 +219,7 @@ public static unsafe class Scanner {
             if (!pool.Work.TryPop(out dir)) return;
             subs.Clear();
             ScanDir(dir, ext, any, top, min, markers, res, subs);
-            if (subs.Count > 0) {
+            if (pool.Recurse && subs.Count > 0) {
                 Interlocked.Add(ref pool.Pending, subs.Count);
                 pool.Work.PushRange(subs.ToArray());
                 pool.Signal.Release(subs.Count);
@@ -771,7 +772,7 @@ try {
     [MediaR2.Scanner]::SetNameLike([string[]]@($ExcludeLike | Where-Object { $_ }))
     [MediaR2.Scanner]::SetFileLike([string[]]@($ExcludeFileLike | Where-Object { $_ }))
 
-    if ($Path -or $KnownFolders) {
+    if ($Path -or $KnownFolders -or $TopPath) {
         $roots = @()
         if ($KnownFolders) {
             $dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
@@ -787,7 +788,7 @@ try {
             if (-not (Test-Path -LiteralPath $p -PathType Container)) { Stop-With 404 }
             (Resolve-Path -LiteralPath $p).ProviderPath
         }
-        if (-not $roots) { Stop-With 404 }
+        if (-not $roots -and -not $TopPath) { Stop-With 404 }
     } else {
         $sys = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
         $roots = @($HOME) + @([IO.DriveInfo]::GetDrives() | Where-Object {
@@ -796,6 +797,19 @@ try {
     }
     $norm = @($roots | ForEach-Object { $_.TrimEnd('\') + '\' } | Sort-Object -Unique)
     $roots = @($norm | Where-Object { $r = $_; -not ($norm | Where-Object { $_ -ne $r -and $r.StartsWith($_, 'OrdinalIgnoreCase') }) })
+
+    $topRoots = @()
+    if ($TopPath) {
+        $topList = foreach ($p in $TopPath) {
+            if (-not (Test-Path -LiteralPath $p -PathType Container)) { Stop-With 404 }
+            (Resolve-Path -LiteralPath $p).ProviderPath.TrimEnd('\') + '\'
+        }
+        $topNorm = @($topList | Sort-Object -Unique)
+        $topRoots = @($topNorm | Where-Object { $t = $_; -not ($roots | Where-Object { $t.StartsWith($_, 'OrdinalIgnoreCase') }) })
+    }
+    $recurse = @($roots | ForEach-Object { $true }) + @($topRoots | ForEach-Object { $false })
+    $roots = @($roots) + @($topRoots)
+    if (-not $roots) { Stop-With 404 }
 
     if ($Upload) {
         if (-not $env:R2_ACCESS_KEY_ID -or -not $env:R2_SECRET_ACCESS_KEY) { Stop-With 401 }
@@ -823,7 +837,7 @@ try {
     }
 
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $scanTask = [MediaR2.Scanner]::Start([string[]]$roots, [int[]]$threads, [string[]]$exts, [string[]]$skipAny, [string[]]$skipTop, [long]$MinSizeKB * 1024, (-not $NoPrune), $cancel.Token)
+    $scanTask = [MediaR2.Scanner]::Start([string[]]$roots, [bool[]]$recurse, [int[]]$threads, [string[]]$exts, [string[]]$skipAny, [string[]]$skipTop, [long]$MinSizeKB * 1024, (-not $NoPrune), $cancel.Token)
     while (-not $scanTask.Wait(50)) { }
     $scan = $scanTask.Result
     $files = $scan.Files
