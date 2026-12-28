@@ -159,9 +159,14 @@ public static unsafe class Scanner {
         return Task.Factory.StartNew(delegate { return Run(roots, threads, exts, skipAny, skipTop, min, markers, ct); }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
+    static HashSet<ulong> projExt;
+
     static ScanResult Run(string[] roots, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
         HashSet<ulong> ext = new HashSet<ulong>();
         foreach (string e in exts) fixed (char* p = e) ext.Add(Pack(p, e.Length));
+        HashSet<ulong> pe = new HashSet<ulong>();
+        foreach (string e in new string[] { "sln", "csproj", "vcxproj", "uproject" }) fixed (char* p = e) pe.Add(Pack(p, e.Length));
+        projExt = pe;
         HashSet<string> any = new HashSet<string>(skipAny, StringComparer.OrdinalIgnoreCase);
         HashSet<string> top = new HashSet<string>(skipTop, StringComparer.OrdinalIgnoreCase);
         ScanResult total = new ScanResult();
@@ -227,19 +232,30 @@ public static unsafe class Scanner {
                     res.Entries++;
                     if ((d.Attr & 0x400) != 0 && (d.Tag & 0x20000000) != 0) { res.Links++; continue; }
                     string name = new string(n, 0, len);
+                    if (markers && (name == ".git" || name == ".svn" || name == ".hg")) {
+                        res.Files.RemoveRange(firstFile, res.Files.Count - firstFile); res.Bytes = bytesBefore;
+                        subs.Clear(); res.Pruned++; return;
+                    }
                     if (any.Contains(name) || (isTop && top.Contains(name))) { res.Pruned++; continue; }
                     subs.Add(dir + name + "\\");
                     continue;
                 }
                 res.Entries++;
-                if (markers && (len == 12 || len == 10)) {
-                    string m = new string(n, 0, len);
-                    if (m == "CACHEDIR.TAG" || m == "pyvenv.cfg") {
+                ulong epack = dot < 0 ? 0 : Pack(n + dot + 1, len - dot - 1);
+                if (markers) {
+                    if (projExt.Contains(epack)) {
                         res.Files.RemoveRange(firstFile, res.Files.Count - firstFile); res.Bytes = bytesBefore;
                         subs.Clear(); res.Pruned++; return;
                     }
+                    if (len == 12 || len == 10) {
+                        string m = new string(n, 0, len);
+                        if (m == "CACHEDIR.TAG" || m == "pyvenv.cfg") {
+                            res.Files.RemoveRange(firstFile, res.Files.Count - firstFile); res.Bytes = bytesBefore;
+                            subs.Clear(); res.Pruned++; return;
+                        }
+                    }
                 }
-                if (dot < 0 || !ext.Contains(Pack(n + dot + 1, len - dot - 1))) continue;
+                if (dot < 0 || !ext.Contains(epack)) continue;
                 if ((d.Attr & 0x400) != 0 && (d.Tag & 0x20000000) != 0) { res.Links++; continue; }
                 if ((d.Attr & 0x441000) != 0) { res.CloudOnly++; continue; }
                 long size = ((long)d.SizeHigh << 32) | d.SizeLow;
@@ -728,17 +744,22 @@ try {
     }
     $skipAny += $Exclude
 
-    if ($Path -and $KnownFolders) { Stop-With 400 }
-    if ($Path) {
-        $roots = foreach ($p in $Path) {
+    if ($Path -or $KnownFolders) {
+        $roots = @()
+        if ($KnownFolders) {
+            $dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+            if (-not $dl) { $dl = Join-Path $HOME 'Downloads' }
+            $roots += @($dl, [Environment]::GetFolderPath('MyPictures'), [Environment]::GetFolderPath('MyVideos')) |
+                Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
+            $sys = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
+            $roots += @([IO.DriveInfo]::GetDrives() | Where-Object {
+                $_.IsReady -and $_.Name -ne $sys -and ($_.DriveType -eq 'Fixed' -or ($IncludeRemovable -and $_.DriveType -eq 'Removable'))
+            } | ForEach-Object { $_.Name })
+        }
+        $roots += foreach ($p in $Path) {
             if (-not (Test-Path -LiteralPath $p -PathType Container)) { Stop-With 404 }
             (Resolve-Path -LiteralPath $p).ProviderPath
         }
-    } elseif ($KnownFolders) {
-        $dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
-        if (-not $dl) { $dl = Join-Path $HOME 'Downloads' }
-        $roots = @($dl, [Environment]::GetFolderPath('MyPictures'), [Environment]::GetFolderPath('MyVideos')) |
-            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }
         if (-not $roots) { Stop-With 404 }
     } else {
         $sys = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
