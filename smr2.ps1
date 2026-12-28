@@ -5,6 +5,7 @@ param(
     [string]$Type = 'Image,Video',
     [string[]]$Exclude = @(),
     [string[]]$ExcludeLike = @('claude', 'codex', 'gemini', 'antigravity'),
+    [string[]]$ExcludeFileLike = @(),
     [switch]$NoPrune,
     [int]$MinSizeKB = 0,
     [switch]$IncludeRemovable,
@@ -138,7 +139,7 @@ public sealed class MediaFile {
 public sealed class Area { public string Path; public long Bytes; public int Count; }
 public sealed class ScanResult {
     public List<MediaFile> Files = new List<MediaFile>();
-    public long Bytes, Dirs, Entries, Pruned, Links, Denied, CloudOnly, TooSmall;
+    public long Bytes, Dirs, Entries, Pruned, Links, Denied, CloudOnly, TooSmall, NameSkipped;
 }
 
 public static unsafe class Scanner {
@@ -166,8 +167,10 @@ public static unsafe class Scanner {
 
     static HashSet<ulong> projExt;
     static string[] nameLike = new string[0];
+    static string[] fileLike = new string[0];
 
     public static void SetNameLike(string[] v) { nameLike = v ?? new string[0]; }
+    public static void SetFileLike(string[] v) { fileLike = v ?? new string[0]; }
 
     static ScanResult Run(string[] roots, int[] threads, string[] exts, string[] skipAny, string[] skipTop, long min, bool markers, CancellationToken ct) {
         HashSet<ulong> ext = new HashSet<ulong>();
@@ -191,7 +194,7 @@ public static unsafe class Scanner {
                     catch (Exception ex) { error = ex; pool.Signal.Release(pool.Threads); }
                     lock (total) {
                         total.Files.AddRange(res.Files); total.Bytes += res.Bytes; total.Dirs += res.Dirs; total.Entries += res.Entries;
-                        total.Pruned += res.Pruned; total.Links += res.Links; total.Denied += res.Denied; total.CloudOnly += res.CloudOnly; total.TooSmall += res.TooSmall;
+                        total.Pruned += res.Pruned; total.Links += res.Links; total.Denied += res.Denied; total.CloudOnly += res.CloudOnly; total.TooSmall += res.TooSmall; total.NameSkipped += res.NameSkipped;
                     }
                 });
                 t.IsBackground = true; t.Start(); all.Add(t);
@@ -267,6 +270,12 @@ public static unsafe class Scanner {
                     }
                 }
                 if (dot < 0 || !ext.Contains(epack)) continue;
+                if (fileLike.Length > 0) {
+                    string fn = new string(n, 0, len); bool skip = false;
+                    for (int li = 0; !skip && li < fileLike.Length; li++)
+                        if (fn.IndexOf(fileLike[li], StringComparison.OrdinalIgnoreCase) >= 0) skip = true;
+                    if (skip) { res.NameSkipped++; continue; }
+                }
                 if ((d.Attr & 0x400) != 0 && (d.Tag & 0x20000000) != 0) { res.Links++; continue; }
                 if ((d.Attr & 0x441000) != 0) { res.CloudOnly++; continue; }
                 long size = ((long)d.SizeHigh << 32) | d.SizeLow;
@@ -760,6 +769,7 @@ try {
     }
     $skipAny += $Exclude
     [MediaR2.Scanner]::SetNameLike([string[]]@($ExcludeLike | Where-Object { $_ }))
+    [MediaR2.Scanner]::SetFileLike([string[]]@($ExcludeFileLike | Where-Object { $_ }))
 
     if ($Path -or $KnownFolders) {
         $roots = @()
@@ -819,7 +829,7 @@ try {
     $files = $scan.Files
     $response.scan = [ordered]@{
         files = $files.Count; bytes = $scan.Bytes; dirs = $scan.Dirs; entries = $scan.Entries
-        pruned = $scan.Pruned; links = $scan.Links; denied = $scan.Denied; cloudOnly = $scan.CloudOnly; tooSmall = $scan.TooSmall
+        pruned = $scan.Pruned; links = $scan.Links; denied = $scan.Denied; cloudOnly = $scan.CloudOnly; tooSmall = $scan.TooSmall; nameSkipped = $scan.NameSkipped
         ms = $clock.ElapsedMilliseconds
     }
     $response.areas = [object[]]@([MediaR2.Scanner]::Areas($files, [string[]]$roots, 20) | ForEach-Object {
