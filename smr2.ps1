@@ -14,6 +14,7 @@ param(
     [switch]$FullSpeed,
     [switch]$AllowMetered,
     [string]$Report,
+    [int]$Limit = 0,
     [switch]$Progress
 )
 
@@ -510,10 +511,11 @@ public sealed class Uploader {
         Failures.Enqueue(x);
     }
 
-    public Task Start(List<MediaFile> files, bool polite, double maxBytesPerSec) {
+    public Task Start(List<MediaFile> files, bool polite, double maxBytesPerSec, int limit) {
         List<Item> small = new List<Item>(), large = new List<Item>();
         HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (MediaFile f in files) {
+            if (limit > 0 && PlannedFiles >= limit) break;
             try {
                 string path = f.Path.StartsWith(@"\\") ? "UNC/" + f.Path.Substring(2) : f.Path.Substring(0, 1).ToUpperInvariant() + f.Path.Substring(2);
                 Item it = new Item(); it.File = f; it.Key = (prefix.Length > 0 ? prefix + "/" : "") + path.Replace('\\', '/');
@@ -711,7 +713,7 @@ $proc = [Diagnostics.Process]::GetCurrentProcess()
 $oldPriority = $proc.PriorityClass
 $cancel = New-Object Threading.CancellationTokenSource
 try {
-    if ($MinSizeKB -lt 0 -or $Concurrency -lt 0 -or $Concurrency -gt 256 -or $MaxMbps -lt 0) { Stop-With 400 }
+    if ($MinSizeKB -lt 0 -or $Concurrency -lt 0 -or $Concurrency -gt 256 -or $MaxMbps -lt 0 -or $Limit -lt 0) { Stop-With 400 }
     $exts = foreach ($t in $Type.Split(',')) {
         if (-not $kinds.ContainsKey($t.Trim())) { Stop-With 400 }
         $kinds[$t.Trim()].Split(' ')
@@ -784,7 +786,7 @@ try {
     if ($Upload) {
         while (-not $listing.Wait(100)) { }
         $uploadClock.Start()
-        $task = $up.Start($files, (-not $FullSpeed), $MaxMbps * 125000.0)
+        $task = $up.Start($files, (-not $FullSpeed), $MaxMbps * 125000.0, $Limit)
         while (-not $task.Wait(1000)) {
             if ($Progress) { Write-Response ([ordered]@{ code = 102; upload = Get-UploadState $up $uploadClock.ElapsedMilliseconds }) }
         }
